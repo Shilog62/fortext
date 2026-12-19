@@ -1,0 +1,1837 @@
+# MARKET_DATA_MULTI_VENUE_CONNECTIVITY_DESIGN_v1_1
+
+- Document ID: MDVC-001
+- Version: 1.1
+- Status: Design baseline for future implementation and controlled review
+- Date: 2026-11-26 (v1.0); revised 2026-12-20 (v1.1)
+- Scope: Market-data acquisition, source adapters, canonical market-data contracts, quality, recovery, multi-venue expansion
+- Initial reference market: bitFlyer BTC_JPY Spot, Public API only
+- Product/system name: Not yet decided
+- Repository note: `fortext` is the GitHub repository name only; it is not the product or system name.
+
+---
+
+## 0. Document purpose and relationship
+
+本書は、投資システムにおける市場データ取得・正規化・品質管理・複数取引所／複数市場接続の設計基準を定義する。
+
+初期基準はbitFlyer BTC_JPY SpotのPublic Market Dataである。将来、暗号資産の別取引所、株式市場、FX市場、その他のデータプロバイダーを追加しても、各接続先の仕様を無理に一つの形式へ押し込まず、共通の意味モデルと接続先固有Adapterを分離する。
+
+本書は、次の既存資料を置き換えない。
+
+- Phase 1-A/B coding handoff v11.4.3
+- `PROJECT_ARCHITECTURE_BASELINE_v1_0.md`
+- `MULTI_ASSET_ARCHITECTURE_ADDENDUM_v2.md`
+- `PHASE1_TRANSPARENCY_GUI_DESIGN_ADDENDUM_v1.md`
+- `TRANSPARENCY_GUI_DETAILED_DESIGN_v1_0.md`
+
+Phase 1-A/B handoff v11.4.3が定義する既存のJSON Schema、SQL、Event Ledger、Hash契約を本書によって変更してはならない。新しいデータ種別やフィールドが必要な場合は、既存契約を確認した上で、別途のversioned schema changeとしてレビューする。
+
+本書は将来設計資料であり、現在進行中のSprint 0およびPhase 1-A/Bの作業範囲を拡張しない。現担当エージェントに追加取引所、Private API、注文、戦略実行、GUI等を先行実装させてはならない。
+
+### 0.1 v1.1 revision scope
+
+v1.1はv1.0に対する設計上の曖昧さ解消であり、設計書のみの修正である（コード変更なし）。v1.1の変更は原則として追加・明確化であり、以下を変更しない。
+
+- Phase 1-A/B handoff v11.4.3が定義するJSON Schema、SQL、Event Ledger、Hash契約
+- 既存の章構成・用語・技術選定（§3.3の技術構成を含む）
+- 初期対象（bitFlyer BTC_JPY Spot Public API）
+
+v1.1で追加された論理レコード（Consumer Eligibility判定記録、Storage Recovery手順、Queue Overflow記録、Provider Failover記録等）は、実装時にPhase 1-A/B既存契約へ反映する場合、別途のversioned schema changeとしてレビュー必須とする。v1.1本書自体は既存契約の変更を授权しない。
+
+なお、上に列挙した参照資料5件（handoff v11.4.3、`PROJECT_ARCHITECTURE_BASELINE_v1_0.md`、`MULTI_ASSET_ARCHITECTURE_ADDENDUM_v2.md`、`PHASE1_TRANSPARENCY_GUI_DESIGN_ADDENDUM_v1.md`、`TRANSPARENCY_GUI_DETAILED_DESIGN_v1_0.md`）はv1.1作成時点で提供されておらず、本書による整合性確認は未完了である。実装着手前に必ず確認すること（詳細は`MARKET_DATA_MULTI_VENUE_CONNECTIVITY_REVIEW_REPORT_v1_1.md`参照）。
+
+## 1. Objectives and non-goals
+
+### 1.1 Objectives
+
+1. 取引所・データプロバイダー固有のAPI仕様を隔離する。
+2. 元データを不変の形で保存し、後から正規化結果を再現・検証できるようにする。
+3. 価格、数量、timestamp、instrument、market typeの意味を失わずに正規化する。
+4. REST、WebSocket、履歴データを目的に応じて併用する。
+5. 接続切断、欠損、重複、順序逆転、遅延、Rate Limit、再起動を検知し、データ品質へ反映する。
+6. どの値も、source、instrument mapping、parser version、取得時刻、利用可能時刻まで追跡できるようにする。
+7. 一つのvenueやproviderの障害が、無関係なhealthy feedを不用意に停止させないよう分離する。
+8. ただし、共有Ledger、Clock、資産評価、Riskに必要な基準データの整合性が失われた場合は、影響するRisk-Increasing処理をFail-Closedにする。
+9. 複数市場の比較・統合時に、異なる商品・契約・取引条件を同一商品と誤認しないようにする。
+10. 将来のBacktest、Paper、GUI、Portfolio、Risk、Accountingに信頼できるMarket Dataを提供する。
+
+### 1.2 Non-goals
+
+- 現時点でbitFlyer以外のvenueを接続すること
+- 現時点で株式・FX・CFD・先物・信用・空売りを取引対象にすること
+- Private API、Account API、注文API、出金APIの利用
+- API Key / Secretの導入
+- 取引所間アービトラージや自動売買の実装
+- 全providerのデータを無条件に一つの価格系列へ統合すること
+- 取得できないtimestamp、sequence、depth、historical dataを推測で生成すること
+- TradingView等の画面表示用データをシステムの正本データとして採用すること
+- LLMによるデータ品質判定、欠損補完、価格決定、接続制御
+- データプロバイダーの契約・利用権・再配布権を確認せずに商用利用すること
+
+## 2. Design principles
+
+### 2.1 Source truth preservation
+
+- Providerから受信したRaw payloadは、取得時点の内容を保持する。
+- Raw payloadを正規化結果で上書きしない。
+- Parser / Normalizerの修正は、新しいversionで再処理できるようにする。
+- Providerの意味と内部の意味を別フィールドで保持する。
+- Providerが返さない情報を、正規化の都合で作り出さない。
+
+### 2.2 Venue, provider, instrument are different concepts
+
+次の概念を混同しない。
+
+- `Venue`: 取引・注文・市場の場所。例: bitFlyer Japan.
+- `DataProvider`: 市場データを配信する事業者・接続先。
+- `DataFeed`: Providerから提供される具体的なfeed / channel / endpoint.
+- `Instrument`: 経済的・契約的な商品識別子。
+- `VenueInstrument`: 特定venue上でのinstrument表記と取引条件。
+- `SourceInstrumentCode`: Providerが使用するproduct code / ticker / symbol.
+- `Account`: 将来の取引口座。Market Data Public接続とは分離する。
+
+一つのvenueが複数のfeedを持つ場合もあれば、同じinstrumentについて複数providerがデータを提供する場合もある。これらを一つのIDにまとめない。
+
+### 2.3 No universal market-data assumption
+
+株式、暗号資産Spot、Crypto CFD、Perpetual、Futures、FX spot、FX CFDは、それぞれ数量、取引時間、価格、settlement、corporate action、funding、margin、fee等が異なる。単一の`symbol`と`price`だけで同一視してはならない。
+
+### 2.4 Fail closed on material uncertainty
+
+データ品質の問題が、strategy signal、valuation、Risk calculation、Backtest fill、order eligibilityに影響する場合、該当範囲を`INVALID` / `STALE` / `UNAVAILABLE`として扱う。品質不明を正常データとして扱ってはならない。
+
+### 2.5 Scope isolation
+
+障害は次の単位で分類する。
+
+- connection
+- feed / channel
+- provider
+- venue
+- instrument
+- asset class
+- shared infrastructure
+
+一つのinstrumentのデータ異常を、根拠なく全市場停止へ拡大しない。一方、共通Clock、Ledger、共通データ保存、共通FX conversion等に重大な障害がある場合は、その依存先を使うRisk-Increasing処理を停止する。
+
+### 2.6 Quality state management scope and propagation (v1.1 addition)
+
+品質状態は次の水準で個別に管理し、混同しない。
+
+| 水準 | 対象 | 例 |
+|---|---|---|
+| Event | 単一の正規化イベント | VALID / INVALID / DUPLICATE / OUT_OF_ORDER |
+| Feed | Providerの单一のfeed / channel / endpoint | LIVE / STALE / DEGRADED / UNAVAILABLE |
+| Instrument | 正規商品識別子とメタデータ | MAPPING_UNRESOLVED / METADATA_INVALID |
+| Provider | プロバイダー全体 | OPERATIONAL / DEGRADED / UNAVAILABLE |
+| Consumer Eligibility | 利用者ごとの利用許可（§15.4） | 利用許可判定記録（品質状態とは別概念） |
+
+伝播規則:
+
+- 一つのFeedの異常は、無関係な他のFeedやInstrumentへ自動的に伝播させない。
+- Instrumentのメタデータ上の問題は、そのinstrumentにmappingされている系列と、それを参照するmapping versionに影響する範囲に限定する。
+- Provider全体の障害は、そのproviderに依存すると宣言されたfeedのみに影響する。
+- 一方、共有infrastructure（Ledger、Clock、Storage、共通FX conversion等）の重大障害は、その依存先を利用するすべての処理へ正しく伝播する。依存先は自らのデータが品質要件を満たせないことをFail-Closedで示す。上流のevent quality stateを書き換えることで疑似的に表現しない。
+- Consumer Eligibility（§15.4）は独立した判定記録であり、上記のどの水準の状態 alone では自動決定しない。
+
+## 3. Logical architecture
+
+### 3.1 Data path
+
+```text
+[Provider REST / WebSocket / Historical API]
+                  |
+                  v
+       [Venue / Provider Adapter]
+                  |
+                  v
+          [Raw Ingest Envelope]
+                  |
+          +-------+--------+
+          |                |
+          v                v
+   [Raw Archive]     [Ingress Validation]
+          |                |
+          +-------+--------+
+                  |
+                  v
+         [Canonical Normalizer]
+                  |
+                  v
+       [Data Quality / Identity Check]
+                  |
+          +-------+--------+
+          |                |
+          v                v
+ [Normalized Event]   [Quarantine]
+          |
+          v
+ [Event Ledger / Dataset Store]
+          |
+          +--------------------+
+          |                    |
+          v                    v
+ [Time-series / Parquet] [Read Models / Projections]
+          |
+          v
+ [Bars / Features / Backtest / Paper / UI]
+```
+
+### 3.2 Component responsibilities
+
+**Venue / Provider Adapter**
+- Provider endpoint, channel, authentication model (Public-only in current initial scope), payload schema, heartbeat, pagination, reconnect behaviorを理解する。
+- Raw payloadを内部domain objectへ直接変換せず、まず`Raw Ingest Envelope`へ格納する。
+- Provider固有の仕様変更をAdapter内で吸収し、domain semanticsを勝手に変更しない。
+
+**Raw Archive**
+- 受信したpayloadを不変形式で保存する。
+- Source、feed、connection session、received_at、raw payload hash、artifact path/referenceを保持する。
+- Raw dataの再処理可能性を確保する。
+
+**Ingress Validation**
+- サイズ、encoding、JSON shape、required field、numeric parse、provider schema versionを検査する。
+- malformed payloadはQuarantineへ送り、正常イベントとして下流に流さない。
+
+**Canonical Normalizer**
+- Provider固有表現を正規ドメイン型へ変換する。
+- Unit、price scale、quantity scale、side、timestamp semanticsを明示する。
+- 未知enum、未定義market type、symbol mapping不明を暗黙変換しない。
+
+**Data Quality**
+- Freshness、continuity、duplicate、out-of-order、schema mismatch、coverage gap、book validity等を評価する。
+- 品質状態と理由を出し、source dataそのものを書き換えない。
+
+**Storage / Ledger**
+- 既存のEvent Ledger契約に従い、append-onlyで保持する。
+- Raw、normalized、derived datasetを区別する。
+- Projectionは再構築可能とし、raw sourceを失わない。
+
+### 3.3 Existing stack compatibility
+
+Phase 1-A/B Architecture Baselineとの互換性を維持する。
+
+- Python 3.12 / 3.13
+- `httpx` AsyncClient for Public REST GET
+- `websockets` for the selected bitFlyer Public JSON-RPC WebSocket transport
+- Pydantic v2 at external boundaries
+- immutable domain value objects
+- gzip NDJSON raw archive
+- PyArrow / Parquet normalized datasets
+- SQLite WAL with one `SQLiteWriteCoordinator`
+- DuckDB read-only analytics
+- pytest / pytest-asyncio / Hypothesis / Respx / Ruff / mypy
+
+この技術構成の再検討は、既存BaselineとPhase 1-A/B contractの別レビューなしに行わない。
+
+## 4. Canonical entity model
+
+### 4.1 Venue
+
+Minimum logical attributes:
+- `venue_id`: stable internal ID
+- `venue_name`
+- `jurisdiction` / operating region
+- `asset_classes_supported`
+- `market_types_supported`
+- `trading_calendar_id` or `NOT_APPLICABLE`
+- `official_api_documentation_uri`
+- `capability_profile_version`
+- `status`
+- `effective_from` / `effective_to`
+
+Venue metadata must not imply that the venue is approved for trading. Data access approval and execution approval are separate.
+
+### 4.2 DataProvider
+
+- `provider_id`
+- `provider_name`
+- `provider_type` (venue-native / broker / consolidated vendor / public reference)
+- region
+- source terms / entitlement reference
+- redistribution permission status
+- delay classification
+- API documentation version/reference
+- operational status
+
+The same exchange may expose multiple DataProviders or protocols. Provider identity is not interchangeable with the trading Venue.
+
+### 4.3 DataFeed
+
+- `feed_id`
+- `provider_id`
+- `venue_id` if provider feed is venue-specific
+- `feed_type` (REST / WebSocket / file / vendor stream)
+- `channel_or_endpoint`
+- data types supported
+- authentication class (PUBLIC / PRIVATE / VENDOR_TOKEN / UNKNOWN)
+- entitlement
+- timestamp semantics
+- sequence capability
+- historical coverage capability
+- rate/connection limit profile
+- update/frequency behavior
+- source schema version
+- parser adapter version
+
+Initial bitFlyer Public Data feeds must be explicitly marked `PUBLIC`. Private channels and account streams are outside the current scope.
+
+### 4.4 Instrument
+
+A canonical instrument identifies the economic product, not a provider string.
+
+Minimum logical attributes:
+- `instrument_id`
+- `asset_class`
+- `instrument_type`
+- `base_asset` (when applicable)
+- `quote_asset` (when applicable)
+- `settlement_asset` (when applicable)
+- `contract_multiplier` (when applicable)
+- `contract_expiry` (when applicable)
+- `option_right` / `strike` (when applicable)
+- `price_unit`
+- `quantity_unit`
+- `price_scale`
+- `quantity_scale`
+- `tick_size`
+- `lot_size`
+- `minimum_quantity`
+- `minimum_notional`
+- `trading_calendar_id`
+- `corporate_action_policy_id` (equity)
+- `funding / financing model reference` (derivatives/FX)
+- `effective_from` / `effective_to`
+- metadata version
+
+Optional fields remain null / not applicable. Do not populate crypto-only fields for equities or FX products.
+
+### 4.5 VenueInstrumentMapping
+
+Mapping from a canonical instrument to a venue/provider symbol:
+- `mapping_id`
+- `instrument_id`
+- `venue_id`
+- `provider_id`
+- `source_instrument_code`
+- `source_market_type`
+- `product_type`
+- `region`
+- `trading_currency`
+- `effective_from`
+- `effective_to`
+- `mapping_status`
+- validation evidence
+- mapping version
+
+Mapping may be many-to-one or one-to-many; do not assume one canonical instrument has exactly one venue symbol. A change to tick size, contract size, symbol or product meaning requires a new mapping version or effective-dated record.
+
+### 4.6 Initial BTC_JPY identity
+
+The initial approved research instrument is:
+- venue: bitFlyer Japan
+- source product code: `BTC_JPY`
+- product type: Spot
+- base asset: BTC
+- quote asset: JPY
+- position model: Spot inventory, Long Only
+- initial strategy scope: BTC_JPY Spot only
+
+`FX_BTC_JPY` is not the same product as `BTC_JPY` Spot. It represents a derivative/CFD-style market type in the provider's product catalog and is out of initial scope. Do not map it to the Spot instrument merely because the symbol shares BTC and JPY.
+
+The provider's market catalog is dynamic. Discovery of a product does not automatically authorize collection, strategy evaluation, Backtest, or trading. Explicit allowlisting is required.
+
+## 5. Data type taxonomy
+
+Each normalized event must identify its precise data type.
+
+| Data type | Meaning | Typical use |
+|---|---|---|
+| `TRADE` | Individual executed market trade | Last trade, volume, trade replay |
+| `TICKER` | Provider summary of current market state | Display / monitoring |
+| `BEST_BID_ASK` | Best bid and ask | Spread / quote context |
+| `ORDER_BOOK_SNAPSHOT` | Full or provider-defined depth snapshot | Book initialization / display |
+| `ORDER_BOOK_DELTA` | Changes to book levels | Book reconstruction when semantics permit |
+| `CANDLE` | Time-bucketed OHLCV record | Strategy / charts / Backtest |
+| `MARK_PRICE` | Provider-defined mark price | Derivative valuation if approved |
+| `INDEX_PRICE` | Provider-defined index reference | Derivative valuation if approved |
+| `FUNDING_RATE` | Funding rate and settlement metadata | Perpetual / CFD accounting if supported |
+| `INSTRUMENT_METADATA` | Product and venue metadata | Identity validation |
+| `MARKET_STATUS` | Venue/product trading status | Session / trading eligibility |
+| `SESSION_CALENDAR` | Market session, holiday, auction, halt schedule | Equity/FX schedule |
+| `CORPORATE_ACTION` | Split, dividend, symbol change, delisting etc. | Equity adjustment |
+| `FX_CONVERSION_QUOTE` | Currency-pair conversion quote | Reporting/accounting conversion |
+
+A provider message must not be relabeled as a different data type without a documented transformation.
+
+## 6. Canonical raw ingest envelope
+
+Every acquired provider payload is wrapped with transport provenance before normalization.
+
+Logical fields:
+
+- `raw_ingest_id`: unique internal ingest identifier
+- `provider_id`
+- `venue_id` (nullable if source is not venue-specific)
+- `feed_id`
+- `connection_session_id` (nullable for REST)
+- `subscription_id` (nullable for REST)
+- `source_instrument_code` (if applicable)
+- `received_at`: local UTC timestamp captured at ingress
+- `local_ingest_sequence`: monotonically increasing per defined local scope, not provider sequence
+- `provider_event_time`: exact provider time if provided
+- `provider_sequence`: exact provider sequence if provided
+- `provider_message_id`: exact provider ID if provided
+- `http_request_id` / response metadata for REST
+- `raw_payload_bytes` or immutable artifact reference
+- `raw_payload_sha256`
+- `transport_metadata`
+- `adapter_version`
+- `source_schema_version`
+- `ingest_quality_status`
+
+Important distinction:
+- `local_ingest_sequence` is internally assigned and does not prove completeness or ordering at the provider.
+- `provider_sequence` remains null when the provider does not supply one.
+- `provider_event_time` remains null when not supplied.
+- `received_at` is not a substitute for an exchange event timestamp.
+
+Raw payload storage must not silently change numeric precision, JSON field values, timestamp strings, ordering-sensitive arrays or encoding.
+
+## 7. Canonical normalized market-data envelope
+
+After successful parsing and mapping, a domain event may carry:
+
+- `market_data_event_id`
+- `data_type`
+- `instrument_id`
+- `venue_id`
+- `provider_id`
+- `feed_id`
+- `venue_instrument_mapping_version`
+- `event_time` (nullable)
+- `event_time_semantics` (e.g. provider execution time, provider quote update time, candle open/close)
+- `received_at`
+- `available_at`: time the normalized event became eligible for downstream use after validation
+- `provider_sequence` (nullable)
+- `provider_message_id` (nullable)
+- `local_ingest_sequence`
+- `connection_session_id`
+- `raw_ingest_id`
+- `raw_payload_sha256`
+- `normalizer_version`
+- `quality_state`
+- `quality_flags`
+- `source_schema_version`
+
+The exact fields must be aligned with existing v11.4.3 schema contracts before implementation. This logical model does not authorize direct edits to canonical Phase 1-A/B schemas.
+
+## 8. Timestamp, ordering and clock semantics
+
+### 8.1 Timestamp classes
+
+- `event_time`: when the exchange/provider says the event occurred.
+- `published_at`: when the provider says the information was published, if provided.
+- `received_at`: when this system received the message.
+- `available_at`: when the validated event became usable by downstream components.
+- `bar_open_time` / `bar_close_time`: the interval boundary semantics for a bar.
+- `local_ingest_sequence`: internal arrival sequence under a declared scope.
+- `provider_sequence`: provider-supplied sequence, if any.
+
+No field should be populated from another class merely to avoid null.
+
+### 8.2 Clock
+
+- All internal timestamps use UTC.
+- Host clock synchronization is monitored.
+- Wall-clock time and monotonic elapsed time are distinct.
+- Monotonic clock is used for connection timeouts, backoff and elapsed-duration measurement.
+- UTC wall clock is used for event receipt, audit metadata and cross-process correlation.
+- Clock skew beyond the approved tolerance triggers a quality warning and may block time-sensitive strategy evaluation.
+- The system records clock-health status; it does not rewrite source event timestamps to match local clock.
+
+### 8.3 Ordering
+
+Ordering guarantees are scoped to provider and transport:
+- A provider sequence may establish an order only within its documented scope.
+- A single WebSocket connection's message delivery order does not prove no messages were missed.
+- Ordering across separate connections/channels is not assumed.
+- Timestamps with equal precision do not uniquely order simultaneous records.
+- Local receipt order is not equivalent to provider event order.
+
+When a source has no event sequence, the system must not invent one and label it as provider sequence.
+
+## 9. bitFlyer Public Data adapter baseline
+
+This section records the current official-documentation-derived facts for the initial provider adapter. Provider documentation may change. Before implementing or changing the adapter, re-check the official specification and save the checked version/date in the adapter contract.
+
+### 9.1 HTTP Public API
+
+Official API documentation:
+- Base URL: `https://api.bitflyer.com/v1/`
+- Public HTTP APIs do not require an API Key.
+- Market list endpoints include `/getmarkets` and `/markets`.
+- Order book: `/getboard` or `/board`.
+- Ticker: `/getticker` or `/ticker`.
+- Executions: `/getexecutions` or `/executions`.
+- Order book status: `/getboardstate`.
+- Exchange health: `/gethealth`.
+
+Initial adapter allowlist:
+- market list discovery (metadata only);
+- BTC_JPY ticker;
+- BTC_JPY order book snapshot;
+- BTC_JPY executions;
+- BTC_JPY board state;
+- BTC_JPY exchange health.
+
+No other product is automatically subscribed or normalized for strategy use.
+
+### 9.2 Endpoint semantics that must remain distinct
+
+`/getboardstate` returns `health` and `state` (and optional data). It describes both exchange health and product/order-book state.
+
+`/gethealth` returns `status`, corresponding to the exchange health level.
+
+These are not interchangeable:
+- `health` / `status`: exchange-level operational condition as documented.
+- `state`: order-book / product state as documented.
+
+Unknown future enum values must be preserved as raw source values, mapped to `UNKNOWN_PROVIDER_STATE`, and surfaced as a compatibility warning. They must not crash parsing or be treated as `NORMAL`.
+
+### 9.3 REST market data timestamps
+
+The current public `/getticker` response includes a UTC `timestamp` and `tick_id`; store both according to their documented semantics. Do not assume `tick_id` is a globally continuous trade sequence.
+
+The public `/getboard` response contains `mid_price`, `bids`, and `asks`, but the documented response does not provide an event timestamp or sequence. For that response:
+- `event_time = null`;
+- `provider_sequence = null`;
+- `received_at` is recorded locally;
+- the snapshot may be used only with the quality limits appropriate to a REST snapshot;
+- do not invent an exchange event time based on receipt time.
+
+### 9.4 REST executions pagination and retention
+
+`/getexecutions` supports `count`, `before`, and `after`. The current documentation states that `before` retrieval is limited to the previous 31 days.
+
+Consequences:
+- REST executions cannot be treated as an unlimited historical archive.
+- Realtime capture and local archival are required for long-term completeness.
+- Backfill must record requested range, cursor/ID bounds, response bounds, and any known retention limit.
+- A gap older than the provider's documented retrieval window may be unrecoverable from this endpoint; mark it `UNRECOVERABLE_GAP` unless another validated source exists.
+- Pagination must use provider IDs exactly as specified; do not substitute local sequence IDs.
+
+### 9.5 REST API rate limit
+
+The official HTTP API documentation currently states a limit of 500 requests per five minutes for the same IP address, with a separate Private API limit. The initial system is Public-only, but all REST clients from the same egress IP must share one internal RateGovernor.
+
+The internal governor must remain below the provider's documented ceiling and reserve headroom for:
+- retries;
+- health checks;
+- recovery/backfill;
+- metadata refresh;
+- other applications sharing the same external IP.
+
+Do not code the provider ceiling as a target operating rate. Exact per-endpoint and future changes must be revalidated against official documentation.
+
+### 9.6 Realtime API protocol
+
+The official Realtime API documents two protocols:
+- Socket.IO 2.0 over WebSocket;
+- JSON-RPC 2.0 over WebSocket.
+
+The existing architecture baseline selects the `websockets` Python package and a bitFlyer Public JSON-RPC WebSocket adapter. This design retains that choice unless a separate compatibility review approves a change.
+
+JSON-RPC endpoint:
+- `wss://ws.lightstream.bitflyer.com/json-rpc`
+
+Relevant public channels for BTC_JPY:
+- `lightning_ticker_BTC_JPY`
+- `lightning_executions_BTC_JPY`
+- `lightning_board_snapshot_BTC_JPY`
+- `lightning_board_BTC_JPY`
+
+The Public channels do not require Private-channel authentication. The initial collector must not subscribe to Private channels.
+
+### 9.7 Realtime continuity and reconnect
+
+Official documentation states that subscription provides information from the time the subscription is established; events emitted while disconnected are not replayed after reconnection. It also states that messages on a single connection are delivered in order, while disconnections can occur for maintenance or network reasons.
+
+Therefore:
+- every WebSocket connection gets a new `connection_session_id`;
+- a disconnected interval is recorded;
+- the system must not claim continuity across the interval unless a separately validated backfill reconciles it;
+- reconnect success does not mean data continuity has been restored;
+- the adapter must resubscribe and confirm every requested channel;
+- health state returns to `LIVE` only after the required channel-specific recovery conditions are met;
+- events received after reconnect do not erase the historic gap record.
+
+### 9.8 Ticker channel
+
+The official channel is `lightning_ticker_{product_code}`.
+
+Ticker updates are emitted when the ticker changes, but frequency may be limited for reasonable delivery efficiency. The provider documentation advises using executions when the latest last-trade price must be obtained accurately.
+
+Consequences:
+- ticker is a market summary/monitoring stream, not a substitute for every trade;
+- trade history must use the execution channel and/or REST executions;
+- ticker messages do not replace individual trade events;
+- latest ticker value may be older than latest execution and must carry its own source time and freshness state.
+
+### 9.9 Executions channel
+
+The official channel is `lightning_executions_{product_code}`.
+
+A message may contain multiple execution records, including:
+- `id`
+- `side`
+- `price`
+- `size`
+- `exec_date`
+- buy/sell child-order acceptance IDs
+
+`side` identifies the taker side according to the provider documentation and may be empty for certain matching methods such as auction matching. An empty side must remain unknown/empty; do not infer direction from trade price movement.
+
+Each execution is deduplicated using provider-native identity with venue/product scope. A local ingest ID is not a substitute for the provider execution ID.
+
+### 9.10 Order book snapshot and delta
+
+The official snapshot channel is `lightning_board_snapshot_{product_code}`. The official delta channel is `lightning_board_{product_code}`.
+
+Documented constraints include:
+- snapshots are rate-limited for delivery efficiency;
+- delta channel is intended for updates;
+- bid/ask array order is not guaranteed;
+- delta `size = 0` means a price level is removed;
+- special auction-related messages may use `price = 0`.
+
+Therefore:
+- sort snapshot levels using a documented price ordering before internal calculations;
+- treat `size = 0` as a delete operation only under the provider's documented delta semantics;
+- handle `price = 0` through explicit auction/special-case logic, not as a tradable zero-price level;
+- preserve raw arrays before sorting or transforming;
+- never assume a snapshot is delivered on every book update.
+
+**Critical limitation:** the documented public board snapshot/delta payload does not provide an exchange sequence or event timestamp in the listed fields. A locally reconstructed book may be useful for monitoring, but its completeness across initialization and reconnect cannot be mathematically proven from a missing provider sequence alone. The adapter must expose a `BOOK_CONTINUITY_UNVERIFIED` quality state unless a stronger provider guarantee is separately verified. Do not use such a book as a guaranteed executable-liquidity estimate or sole Risk input.
+
+### 9.11 Market catalog and product type
+
+The market list includes product codes and market types such as `Spot` and `FX`. Product availability may vary by region and may change.
+
+The initial allowlist remains BTC_JPY Spot. In particular:
+- do not auto-enable all products returned by `/getmarkets`;
+- do not merge `BTC_JPY` Spot with `FX_BTC_JPY`;
+- do not assume an `FX` product is spot merely because base/quote symbols match;
+- product type and contract model must be verified for every mapping version.
+
+## 10. Adapter contracts
+
+### 10.1 Adapter interface
+
+A Provider Adapter should implement the logical operations applicable to that provider:
+
+- `discover_instruments()`
+- `fetch_snapshot(instrument, data_type)`
+- `fetch_history(instrument, data_type, range_or_cursor)`
+- `open_stream(feed_subscriptions)`
+- `close_stream()`
+- `parse_raw_message(raw_envelope)`
+- `normalize(parsed_message, mapping_version)`
+- `classify_provider_error(error)`
+- `get_capability_profile()`
+
+Not every provider supports every operation. Unsupported capabilities return an explicit `UNSUPPORTED` result; they do not return fabricated empty market data.
+
+This is a logical interface definition, not a directive to create all methods in the current sprint.
+
+### 10.2 Capability registry
+
+For each provider/feed/instrument combination, register:
+- supported data types;
+- realtime support;
+- historical support;
+- history retention;
+- max request size;
+- pagination type;
+- timestamp semantics;
+- provider sequence availability;
+- snapshot/delta availability;
+- update frequency / throttling behavior;
+- max channels / connections if documented;
+- rate-limit policy;
+- authentication requirement;
+- licensing/entitlement;
+- known limitations;
+- last documentation verification time.
+
+A capability may be `UNKNOWN`. `UNKNOWN` must not be treated as `SUPPORTED`.
+
+### 10.3 Adapter error taxonomy
+
+- `NETWORK_CONNECT`
+- `NETWORK_TIMEOUT`
+- `TLS_FAILURE`
+- `HTTP_RATE_LIMIT`
+- `HTTP_SERVER_ERROR`
+- `HTTP_CLIENT_ERROR`
+- `AUTH_REQUIRED`
+- `AUTH_FAILURE`
+- `SUBSCRIPTION_REJECTED`
+- `PROVIDER_MAINTENANCE`
+- `PROVIDER_BUSY`
+- `PROVIDER_MARKET_CLOSED`
+- `UNSUPPORTED_INSTRUMENT`
+- `UNSUPPORTED_CHANNEL`
+- `SCHEMA_MISMATCH`
+- `MALFORMED_PAYLOAD`
+- `UNKNOWN_PROVIDER_ERROR`
+
+Error classification preserves provider code/message in raw evidence while mapping to a stable internal category. Unknown errors are not silently converted to success.
+
+## 11. Instrument mapping and market semantics
+
+### 11.1 Mapping process
+
+A new provider symbol may only be admitted through this process:
+
+1. Retrieve provider market catalog from an approved endpoint.
+2. Preserve raw catalog response.
+3. Compare source symbol, product type, base/quote, settlement, region and contract details.
+4. Match against a canonical `Instrument` or propose a new instrument.
+5. Validate tick/lot/minimum size and unit scale.
+6. Verify data access and usage entitlement.
+7. Create an effective-dated `VenueInstrumentMapping`.
+8. Register an adapter capability profile.
+9. Run contract tests against captured fixtures.
+10. Enable collection through an explicit allowlist change.
+
+Do not create a canonical instrument from symbol text alone.
+
+### 11.2 Identity conflict
+
+If two provider symbols appear similar but differ in:
+- Spot vs CFD/perpetual/future;
+- settlement asset;
+- contract multiplier;
+- index vs executable price;
+- deliverable vs cash-settled;
+- quote currency convention;
+- trading region;
+- session / auction model;
+
+they must remain distinct canonical instruments unless reviewed evidence proves equivalence.
+
+### 11.3 Metadata versioning
+
+Changes to tick size, lot size, multiplier, symbol mapping, session calendar, trading status or instrument type must be versioned with effective times. A current metadata value must not be retroactively applied to historical records if the value differed at the time.
+
+## 12. Collection strategy: REST and WebSocket
+
+### 12.1 Complementary roles
+
+REST:
+- initial metadata discovery;
+- periodic health/state snapshots;
+- bounded historical backfill;
+- explicit recovery verification;
+- low-frequency reference snapshots.
+
+WebSocket:
+- realtime trade/ticker/book updates where supported;
+- low-latency event acquisition;
+- continuous capture during active session.
+
+Neither is a universal replacement for the other.
+
+### 12.2 Startup sequence
+
+1. Load validated static configuration and allowlist.
+2. Verify clock health.
+3. Verify storage and durable raw archive readiness.
+4. Load current instrument mappings and capability profile.
+5. Fetch market catalog / metadata if configured.
+6. Validate target product is still available and has expected market type.
+7. Establish realtime connection.
+8. Subscribe only to allowlisted public channels.
+9. Record subscription acknowledgements.
+10. Receive and persist raw events.
+11. For order book, perform channel-specific initialization and quality checks.
+12. Execute REST health/status check.
+13. Enter `LIVE` collection state only for feeds meeting all required checks.
+14. Record the session and collection readiness evidence.
+
+If storage is not ready, the collector must not consume unbounded stream data and discard it. It should remain not-ready or stop safely.
+
+### 12.3 REST backfill
+
+- Backfill is endpoint-specific and retention-aware.
+- Store requested cursor/range and returned cursor/ID boundaries.
+- Deduplicate by provider-native event identity.
+- Use overlap windows when supported to capture late-arriving records.
+- Do not claim a complete range when provider history is bounded or pagination cannot establish full coverage.
+- If a provider lacks stable identifiers, define a conservative source-specific dedupe method and record its collision/false-duplicate risk.
+- Backfill corrections are appended as new evidence; never rewrite already persisted raw artifacts.
+
+### 12.4 Poll scheduling
+
+- All REST clients using the same provider egress share a single rate governor where limits are shared by IP/account.
+- Reserve headroom for health checks and recovery.
+- Use bounded exponential backoff with jitter for transient failures.
+- Do not retry malformed requests indefinitely.
+- Honor provider retry guidance if explicitly returned.
+- A retry must retain the original request identity and attempt number.
+- Rate-limit state is visible to Operations/GUI.
+
+### 12.5 No blind failover
+
+If a provider fails, the system must not silently switch to a different venue/provider and continue the same strategy as if the feed were identical. Any alternate source must have:
+- preapproved mapping;
+- verified price semantics;
+- acceptable freshness and entitlement;
+- explicit source-quality profile;
+- strategy compatibility review;
+- audit trail showing the source change.
+
+Cross-source failover is a separate controlled transition, not an automatic fallback.
+
+### 12.6 Provider failover conditions, prohibitions and traceability (v1.1 addition)
+
+Provider切り替え（failover）を実施してよい条件は以下すべてである。
+
+1. 切り替え先のprovider / feed / instrument / market type について、事前承認済みmappingが存在する（§11.1のprocess完了済み）。
+2. 同一のcanonical instrumentであり、market type、settlement、price semanticsが検証され一致している（§11.2、§22.1）。
+3. 切り替え先のfreshness要件とentitlementが確認されている。
+4. 切り替えイベントがaudit trailに記録されている（切り替え理由、検知根拠、承認記録）。
+
+禁止事項:
+
+- 異なるInstrument、Market Type、Settlement、Price Semanticsのデータを同一系列として混合してはならない。切り替え先がこれらいずれかで異なる場合、failoverではなく対象用途の停止とする。
+- 連続性未検証のデータを「代替としてContinuityあり」と誤って扱ってはならない。
+- 自動fallbackとしての暗黙切り替え（§12.5）は禁止。
+
+切り替え時に追跡可能でなければならないこと:
+
+- 切り替え前後のsource（provider_id / feed_id / connection_session_id）
+- 切り替え時点（received_at基準。provider event timeを捏造しない）
+- 切り替え前後のvenue_instrument_mapping_version
+- 切り替え前後のquality stateとquality flags
+- 切り替えに伴うgap区間（§15.5のgap recordとして記録）
+
+切り替え条件を満たさない場合は、対象用途を停止する（該当consumerのeligibilityを不許可とし、§15.4の判定記録を残す）。収集自体を「正常継続」として扱ってはならない。
+
+## 13. Order book reconstruction and validity
+
+### 13.1 Separate book lifecycle
+
+Book state is independent of connection state.
+
+Suggested book states:
+- `NOT_INITIALIZED`
+- `INITIALIZING`
+- `OBSERVATION_ONLY`
+- `CONTINUITY_UNVERIFIED`
+- `VALIDATED`
+- `STALE`
+- `INVALID`
+- `CLOSED`
+
+`VALIDATED` requires provider evidence sufficient to establish snapshot/delta continuity. If sequence numbers or an equivalent documented integrity mechanism are absent, the state must not be upgraded to `VALIDATED` merely because a snapshot and later deltas were received.
+
+### 13.2 Reconstruction requirements
+
+- Store raw snapshot and raw deltas.
+- Normalize price and size without binary float conversion.
+- Snapshot creates a new local book version.
+- Delta application follows the provider's documented operations.
+- Unknown delta shape or invalid price/size marks the book `INVALID`.
+- Delete of a non-existing price level is logged as an anomaly; handling policy is adapter-specific and tested.
+- Levels are sorted for internal query use, but original provider order remains in raw payload.
+- Crossed/locked book conditions are evaluated against venue-specific semantics; do not assume every temporary cross is malformed.
+- No book is used after its freshness threshold is exceeded.
+
+### 13.3 Reconnect and resynchronization
+
+On disconnect or any continuity-risk event:
+1. mark the affected book `INVALID` immediately;
+2. stop applying old-session deltas;
+3. record disconnection start and last valid receive time;
+4. establish a new connection session;
+5. resubscribe;
+6. obtain a new snapshot;
+7. reset local book state;
+8. apply only deltas whose ordering relative to the snapshot is established by provider guarantees;
+9. if continuity cannot be proven, remain `CONTINUITY_UNVERIFIED` / `OBSERVATION_ONLY`;
+10. retain the incident/gap record.
+
+A reconnect does not make old book history complete. A new snapshot restores a current top-level state only to the extent supported by provider semantics; it does not reconstruct what happened during the missing interval.
+
+### 13.4 Use restrictions
+
+A book in `OBSERVATION_ONLY`, `CONTINUITY_UNVERIFIED`, `STALE` or `INVALID` state:
+- may be shown with an explicit warning;
+- may support limited descriptive analysis only where approved;
+- must not support a claimed executable liquidation estimate;
+- must not be the sole input to order sizing, Risk Gate or capacity claims;
+- must not be treated as queue-position evidence.
+
+### 13.5 Consumer-specific use restrictions for locally reconstructed books (v1.1 addition)
+
+provider sequence / event timestamp が確認できないbitFlyer Public Boardについて、ローカル再構築板の連続性を証明できない場合は `BOOK_CONTINUITY_UNVERIFIED`（§9.10、§13.1）を保持する。この状態の板に対するconsumer別許可条件:
+
+| Consumer | 許可されること | 禁止されること |
+|---|---|---|
+| GUI表示 | 明示的な「continuity unverified」ラベル付き表示・監視 | 警告なしの正本板としての表示 |
+| Research | 記録されたcaveat付きの限定的記述的分析 | 連続性を前提とした統計的推論・価格形成の主張 |
+| Backtest | 不許可（連続性依存入力として使用しない） | fill・liquidity・execution量前提への入力 |
+| Risk Valuation | 板のみのsole inputとしての使用は不許可 | position value / liquidation判断の単独根拠 |
+| Order Book Executable Estimate | 不許可 | executable liquidity推定・約定可能数量の主張 |
+| Live Order Eligibility | 不許可（Live利用は別途承認必須。Appendix B） | 板状態からのLive資格の導出 |
+
+追加規則:
+
+- 接続復旧（reconnect成功）だけで板の完全性が回復したと扱ってはならない。復旧には§13.1の`VALIDATED`条件（provider側の連続性証明に足る証拠）が必要である。
+- 状態の昇格は証拠に基づく明示的な評価のみで行い、自動昇格しない。
+- 各consumerへの板提供は§15.4のeligibility判定記録（理由・ポリシーversion・判定時点）を伴う。
+
+## 14. Candle and derived data construction
+
+### 14.1 Candle provenance
+
+A candle must identify:
+- source feed(s);
+- source trade/quote dataset;
+- aggregation algorithm version;
+- timeframe;
+- bar boundary timezone and anchor;
+- open/high/low/close rule;
+- volume calculation rule and unit;
+- late-event policy;
+- finalization time;
+- bar finality status;
+- input coverage and quality status.
+
+### 14.2 Trade-derived candles
+
+If candles are constructed from executions:
+- use only valid trade events for the specified canonical instrument;
+- order by documented provider event order where available;
+- if event ordering is unavailable, record the limitation and deterministic fallback;
+- open = first valid trade under the selected ordering rule;
+- close = last valid trade under that rule;
+- high/low = max/min trade price;
+- volume = sum of valid trade sizes, subject to the instrument's volume unit;
+- no-trade interval remains missing or explicitly no-trade; do not create a false flat-price candle by default;
+- late trades follow a versioned correction policy;
+- corrected bars are new versions/events, not silent overwrite.
+
+### 14.3 Bar finality
+
+States:
+- `OPEN`: interval still in progress;
+- `PROVISIONAL`: interval ended but late-event / source-completeness policy has not finalized it;
+- `CONFIRMED`: finalization policy met;
+- `INVALID`: input coverage or quality failed.
+
+The exact finalization delay is instrument/provider-specific and must be determined by the source behavior and strategy requirements. Do not pick an arbitrary global delay.
+
+### 14.4 Empty intervals
+
+An empty interval is distinct from:
+- zero volume;
+- provider outage;
+- missing source data;
+- trading halt / closed session.
+
+For 24/7 crypto, a missing trade record must not automatically imply no trade occurred. The system needs an adequate coverage signal before labeling a bucket as `NO_TRADES_CONFIRMED`.
+
+For equities and FX, session calendars determine whether an interval is expected to trade. A closed session is not a missing-data error.
+
+## 15. Data quality model
+
+### 15.1 Quality dimensions
+
+Every data stream should track:
+
+- identity validity;
+- schema validity;
+- numeric validity;
+- timestamp availability/validity;
+- timestamp skew;
+- freshness;
+- continuity;
+- event ordering;
+- duplication;
+- coverage completeness;
+- provider status;
+- connection state;
+- instrument metadata validity;
+- entitlement / delay status.
+
+### 15.2 Quality states
+
+- `VALID`: all required checks for the intended use pass.
+- `PROVISIONAL`: usable only for explicitly permitted provisional purposes.
+- `DEGRADED`: some non-fatal issue exists; permitted use is restricted.
+- `STALE`: data exceeds freshness policy.
+- `INVALID`: data must not be used for the specified purpose.
+- `UNKNOWN`: quality cannot be established.
+- `UNAVAILABLE`: no current value/source exists.
+
+These are data-quality states, not collector connection states. A collector can be connected while its feed is stale or invalid.
+
+### 15.3 Quality flags
+
+Examples:
+- `MISSING_PROVIDER_EVENT_TIME`
+- `MISSING_PROVIDER_SEQUENCE`
+- `SOURCE_DELAYED`
+- `RECEIVE_LATENCY_HIGH`
+- `CLOCK_SKEW`
+- `DUPLICATE_EVENT`
+- `OUT_OF_ORDER_EVENT`
+- `DATA_GAP`
+- `UNRECOVERABLE_GAP`
+- `SCHEMA_CHANGED`
+- `UNKNOWN_ENUM`
+- `INSTRUMENT_MAPPING_UNRESOLVED`
+- `BOOK_CONTINUITY_UNVERIFIED`
+- `BOOK_SNAPSHOT_STALE`
+- `BACKFILL_LIMIT_REACHED`
+- `ENTITLEMENT_UNVERIFIED`
+- `PROVIDER_STATUS_DEGRADED`
+
+A quality flag explains a condition; it does not automatically define whether every consumer may use the data. Consumer-specific use policies are mandatory.
+
+### 15.4 Data quality and consumer eligibility are separate concepts (v1.1 revision)
+
+データ自体の品質評価（§15.1〜§15.3）と、用途ごとの利用許可（consumer eligibility）は別の概念である。品質状態だけで用途ごとの利用許可を自動決定してはならない。
+
+#### 15.4.1 Consumers
+
+少なくとも以下のconsumerを区別する。
+
+| Consumer | 説明 |
+|---|---|
+| GUI | 表示・監視（historical displayを含む） |
+| Research | 探索・分析 |
+| Backtest | バックテスト入力 |
+| Strategy Signal | 戦略シグナル生成 |
+| Paper Trading | 紙取引（executed tradeを伴わないシミュレーション） |
+| Risk Valuation | 資産評価・Risk計算 |
+| Order Book Executable Estimate | 約定可能数量・流動性の推定 |
+| Live Order Eligibility | 実注文の資格判定（別途承認必須。Appendix B。初期対象外） |
+
+#### 15.4.2 Consumer minimum quality policy
+
+v1.0のminimum policyを維持し、Paper Tradingを明示する。
+
+| Consumer | Minimum policy |
+|---|---|
+| GUI historical display | May show DEGRADED/STALE with conspicuous labels |
+| Research exploration | May use selected degraded data only with recorded caveat |
+| Backtest | Must have validated coverage and reproducible data manifest |
+| Strategy signal | Must satisfy strategy-specific freshness and quality gates |
+| Paper Trading | Strategy Signalと同一のfreshness / quality gatesを満たすこと。さらにpaper-onlyであることの承認記録を必須とする（§26 Stage Fの適用対象） |
+| Risk valuation | Must use approved current source and conversion provenance |
+| Order book executable estimate | Requires validated book state and sufficient depth |
+| Live order eligibility | Separate approval; never inferred from data quality alone |
+
+#### 15.4.3 Eligibility decision record
+
+利用許可の判定は、すべて以下の記録を伴う（append-only）。
+
+- eligibility decision ID
+- consumer ID
+- 対象（feed / instrument / dataset / book 参照）
+- 参照したquality stateおよびquality flags
+- 適用ポリシーのバージョン（policy version）
+- 判定理由（どのrule / policy / evidenceにより許可・不許可としたか）
+- 判定時点（decided_at、UTC）
+- 判定責任者（role-based。プロダクト／システム名は未決定のため、責任者はrole placeholderとする）
+
+許可の revoke・再許可は、既存記録の書き換えず新規記録として追加する。
+
+#### 15.4.4 No automatic derivation
+
+- 品質状態の変化のみからeligibilityを自動更新してはならない。
+- 特にLive Order Eligibilityはデータ品質のみから決して導出しない（v1.0から維持）。
+- 判定に必要なevidenceが欠けている場合、安全な動作は not permitted（fail-closed）とする。
+- eligibility判定の根拠となる品質入力は、判定時点のstateを参照し、判定後のstate変化では自動失効しない。失効させる場合は別途のpolicy（version付き）を定義すること。
+
+### 15.5 Gap lifecycle
+
+A gap record includes:
+- gap ID;
+- feed / instrument / data type;
+- start and end time or unknown boundary;
+- detected_at;
+- last known good event;
+- first subsequent observed event;
+- detection method;
+- backfill attempt history;
+- recoverability status;
+- affected dataset versions;
+- consumer impact;
+- resolution event/reference.
+
+States:
+- `OPEN`
+- `BACKFILL_PENDING`
+- `PARTIALLY_RECOVERED`
+- `RECOVERED`
+- `UNRECOVERABLE`
+- `NOT_APPLICABLE` (only where a session calendar proves no data was expected)
+
+A gap cannot be closed merely because the connection is healthy again.
+
+## 16. Deduplication, idempotency and corrections
+
+### 16.1 Provider-native identity
+
+Preferred dedupe identity:
+1. provider event ID + venue/product scope;
+2. documented provider sequence + feed scope;
+3. documented natural key with sufficient uniqueness;
+4. if none exist, source-specific conservative identity plus raw hash and ingest context.
+
+Do not use timestamp-only keys where multiple trades/events can legitimately share the same timestamp.
+
+### 16.2 Idempotent ingestion
+
+Replaying the same raw artifact should not create a second logical event when a documented identity exists. The raw artifact itself remains recorded as an ingestion attempt/source evidence.
+
+### 16.3 Conflicting duplicates
+
+If the same provider ID appears with different payloads:
+- preserve both raw payloads;
+- flag `DUPLICATE_ID_PAYLOAD_CONFLICT`;
+- do not arbitrarily choose one;
+- quarantine or mark the logical record invalid pending review;
+- create an append-only resolution record if adjudicated.
+
+### 16.4 Late events and corrections
+
+A late execution or provider correction:
+- is appended as a new event;
+- links to the prior affected record where possible;
+- triggers affected bar/projection recomputation under a new version;
+- preserves prior output and reason for supersession;
+- records the maximum affected time range.
+
+Do not edit historical raw events or rewrite previously exported evidence.
+
+## 17. Storage and retention architecture
+
+### 17.1 Raw layer
+
+- gzip NDJSON according to the approved Phase 1-A/B baseline.
+- Preserve provider payload and ingest envelope.
+- Store append-only.
+- Include file/artifact content hash and manifest.
+- Rotate files by a deterministic policy (date/feed/size), with atomic finalization.
+- An incomplete file after crash must be marked incomplete and recovered/closed through a verified procedure.
+
+### 17.2 Normalized layer
+
+- Parquet datasets according to the existing baseline.
+- Partition by a declared combination of date, venue/provider, instrument and data type where appropriate.
+- Avoid partition explosion from high-cardinality fields.
+- Preserve exact Decimal-compatible values; no float conversion.
+- Record schema and normalizer version in dataset metadata/manifest.
+- Corrections produce new dataset versions or append-only correction records.
+
+### 17.3 Relational metadata and coordination
+
+- SQLite WAL and one `SQLiteWriteCoordinator` per approved baseline.
+- Metadata tables should index feed, mapping, ingest manifest, coverage, quality incidents, adapter versions and processing watermarks where the existing migration contract permits.
+- Do not add tables or alter existing SQL without a reviewed migration.
+- DuckDB remains read-only for analytics over Parquet as specified by the baseline.
+- The market-data collector must not create a second competing authoritative store.
+
+### 17.4 Retention policy
+
+Retention is defined separately for:
+- raw payloads;
+- normalized events;
+- derived candles;
+- quality incidents;
+- connection/session logs;
+- provider metadata snapshots;
+- data manifests;
+- exported research datasets.
+
+Provider retention limitations and licensing may constrain storage or redistribution. A legal/data-entitlement review is required before long-term storage or sharing beyond the permitted use.
+
+### 17.5 Storage durability and recovery protocol (v1.1 addition)
+
+Raw Archive、Event Ledger、Normalized Dataset（Parquet）、Read Models / Projectionsの保存関係は以下のように定義する。
+
+```text
+[Raw Ingest Envelope] --> [Raw Archive (gzip NDJSON, append-only, hashed)]
+        |                         |
+        v                         v
+[Event Ledger (append-only, existing v11.4.3 contract)]
+        |                         |
+        v                         v
+[Normalized Dataset (Parquet, versioned, manifest-hashed)]
+        |                         |
+        v                         v
+[Read Models / Projections (rebuildable, watermarked)]
+```
+
+各layerは独立にrecovery可能とする。複数ストレージ間の原子的なトランザクションが成立すると仮定してはならない。整合はmanifest・hash・watermarkによる検証でのみ主張する。
+
+#### 17.5.1 保存処理の成功条件
+
+- Raw: payloadとenvelopeが完全に永続化され、content hashとmanifest entryが記録された後のみdurable evidenceとする。書きかけfileはdurableでない。
+- Ledger: 既存Event Ledger契約に従いappend transactionがcommitされた後のみ成功。
+- Parquet: file書き込みが完了し、footer/metadataとmanifest hashが記録された後にのみquery-visibleとする。
+- Read Models / Projections: 上流layerから決定論的に再構築可能であり、build watermarkが整合していることを条件とする。
+
+「部分保存」状態は「保存完了」と区別可能でなければならない。
+
+#### 17.5.2 保存途中でのプロセス停止と再起動時の検出
+
+- 書き込み途中のfileは、明示的なincomplete marker（例: 未commitのmanifest、tmp/incomplete命名、未記載のfooter）により不完全であることを検出可能にする。
+- 再起動時は、未完了のmanifestとincomplete fileを走査し、未処理として下流へ流さない（§19.4のstartup recoveryに統合）。
+- 未完了処理の再実行は、raw hash / provider-native identity-basedの冪等性（§16.2）に従う。
+
+#### 17.5.3 RawとLedgerの整合性確認
+
+- 再起動および定期検査で、raw artifactのhashとmanifestを検証する。
+- Ledger eventが参照する`raw_ingest_id`の実在を検証し、orphan（Ledgerにのみ存在）とmissing（Rawに欠落）を検出する。
+- 不整合はintegrity incidentとして記録し、影響範囲の再処理またはquarantineを行う。黙って受理しない。
+
+#### 17.5.4 Parquetの不完全書き込み検出
+
+- footer/metadata検証とmanifest hashにより、不完全Parquet書き込みを検出する。
+- 不完全なpartitionは`UNAVAILABLE`として扱い、Raw/Ledgerから再構築する。部分的なvisibilityを許可しない。
+
+#### 17.5.5 Projectionの再構築
+
+- Read Models / Projectionsは、宣言されたversionのRaw/Normalized layerから再構築する。
+- 再構築はwatermark基準で行い、中間状態をconsumerへ公開しない。
+- 再構築完了前のdependency利用はfail-closedとする。
+
+#### 17.5.6 再処理時の冪等性
+
+- 同一raw artifactの再処理は、documented identityがある限り重複論理イベントを作成しない（§16.2）。
+- 再処理は新しいevidenceとして記録し、既存のraw recordやexport済み証跡を書き換えない。
+
+#### 17.5.7 HashおよびManifestの検証
+
+- 全layerのcontent hashとmanifest整合を、再起動時および定期検査で検証する。
+- hash不一致はcorrupted artifactとしてquarantineし、再取得（provider retention内）または再処理の判断を行う。判定 unable の場合は影響範囲をfail-closedとする。
+
+#### 17.5.8 Disk Fullなどのストレージ障害時の動作
+
+- storage failure発生時、collectorは無制限にストリームを消費して破棄してはならない（§12.2を継承）。
+- 影響feedを`DEGRADED` / `UNAVAILABLE`とし、新規永続化を停止する。
+- 依存するconsumerは品質要件を満たせないとしてfail-closedする（§2.6の伝播規則）。
+- 容量確保のために既存artifactを自動削除しない。削除は別途承認された運用操作のみ。
+- storage recovery完了の証拠（検証結果記録）なしに収集を再開しない。
+
+## 18. Rate governance, backpressure and resource isolation
+
+### 18.1 RateGovernor
+
+A shared RateGovernor must:
+- aggregate all requests subject to the same provider rate bucket;
+- distinguish IP, API key/account, endpoint and connection limits where documented;
+- enforce a conservative internal ceiling;
+- maintain reserved budget for health/recovery;
+- expose current utilization and block duration;
+- apply bounded backoff and jitter;
+- record every throttling incident.
+
+Do not assume a provider's published rate limit applies independently to every local client if the docs define it per IP.
+
+### 18.2 Queue design
+
+- Use bounded queues for transport-to-validation and validation-to-storage stages.
+- Queue limits must be configured and observable.
+- Queue overflow is a data-quality incident, not a benign warning.
+- Do not silently drop trade events.
+- If raw durable storage cannot keep pace, the collector must mark the affected feed degraded/invalid and take the predefined safe action.
+- A memory queue must not be the only copy of a received event.
+- Critical streams should not be blocked by optional low-priority data subscriptions.
+
+#### 18.2.1 Queue overflow and backpressure rules (v1.1 addition)
+
+- Queue上限: 各queue（transport-to-validation、validation-to-storage等）の上限は明示的に設定し、設定値と実効値を監視可能にする。上限値の根拠は計測に基づく（§27 item 5）のであり、任意の数値を固定しない。
+- Queue使用率監視: 現在depth、使用率、enqueue/dequeue rateをper-feed・per-stageで計測し、GUI / Operationsへ表示する（§23.1のqueue depth項目に統合）。
+- Overflow時の処理:
+  - 重要データ（trade / execution、board snapshot、health等）を黙って破棄してはならない。
+  - overflow発生時はdata loss / delay incidentを記録し、該当feedを`DEGRADED` / `INVALID`としてmarkし、gap record（§15.5）を開く。
+  - 明示されたnon-critical drop policyがある場合のみ、optional低優先度データを破棄よい。破棄はcountを記録し、policy versionを参照する。
+- データ欠落検知: ingress時点の期待count/rangeと永続化済みcount/rangeを比較し、乖離を検出する。乖離はincidentとして記録する。
+- Feed単位の障害分離: 一つのfeedのqueue overflowは、他feedのqueue・connectionへ波及させない（§18.3）。
+- Backpressure: raw永続化が追いつかない場合、上流（subscription / polling間隔）をbounded backoffで減速する。無制限バッファリングは行わない。
+- 再取得・再構築可能性: 欠落区間はprovider retention内（§9.4、§20）で再取得可能か評価し、可能ならbackfill、不可能なら`UNRECOVERABLE_GAP`として記録する。
+- 永続化遅延の検知: `received_at`からraw永続化完了までの経過がpolicy上限を超えた場合、persist latencyとして検知・警告する。policy上限の値は計測後に決定する（根拠なき数値を置かない）。
+
+### 18.3 Isolation
+
+- Separate connection tasks per provider/feed or other explicitly defined failure domain.
+- Separate bounded queues by data type where appropriate.
+- A heavy order-book stream must not starve trade capture.
+- Optional feeds can be disabled without impacting required core feeds.
+- A provider-specific parser failure must not crash the process supervising other independent providers.
+- Shared Ledger/storage failure is a shared dependency incident and must be handled according to the system-wide fail-closed policy.
+
+## 19. Connection state machine and recovery
+
+### 19.1 Collector states
+
+- `STOPPED`
+- `STARTING`
+- `CONNECTING`
+- `SUBSCRIBING`
+- `SYNCHRONIZING`
+- `LIVE`
+- `DEGRADED`
+- `BACKOFF`
+- `FAILED`
+- `STOPPING`
+
+A state transition must be recorded with reason, timestamp and connection/session identity.
+
+### 19.2 Connection health is not data health
+
+Examples:
+- WebSocket connected, no messages received: connection may be open, feed is stale.
+- REST request succeeded, payload failed validation: transport healthy, data invalid.
+- Ticker recent, executions gap exists: ticker healthy, trade continuity degraded.
+- snapshot present, delta continuity unproven: book observation available but not validated.
+
+Do not summarize these distinct states into a single green `CONNECTED` badge.
+
+### 19.3 Reconnect policy
+
+- bounded exponential backoff with jitter;
+- maximum backoff and retry budget configured per provider;
+- no tight reconnect loop;
+- connection close reason captured where available;
+- new session ID for each connection;
+- all subscriptions re-established and acknowledged;
+- per-channel recovery gate;
+- gap records opened/updated;
+- health checks after reconnect;
+- no consumer is told the feed is LIVE until that feed's quality conditions pass.
+
+### 19.4 Restart recovery
+
+At startup:
+- inspect incomplete raw artifacts;
+- validate file hashes/manifests where available;
+- resume from verified cursors only;
+- identify gaps since the last durable source watermark;
+- run bounded backfill if provider permits;
+- otherwise leave the gap unresolved and mark affected datasets;
+- verify mappings/capability profile;
+- do not claim zero downtime based only on process restart success.
+
+## 20. Historical backfill and data coverage
+
+### 20.1 Backfill manifest
+
+Each backfill run records:
+- `backfill_run_id`
+- provider/feed/instrument
+- data type
+- requested start/end or cursor bounds
+- actual returned coverage
+- first/last provider event IDs
+- request count and rate-limit events
+- retry attempts
+- retention/entitlement constraints
+- missing intervals
+- dedupe results
+- completion status
+- adapter/parser version
+- raw artifact IDs and hashes
+
+### 20.2 Coverage states
+
+- `COMPLETE_WITHIN_DECLARED_SCOPE`
+- `PARTIAL`
+- `GAP_PRESENT`
+- `UNRECOVERABLE`
+- `UNKNOWN`
+- `NOT_REQUESTED`
+
+`COMPLETE_WITHIN_DECLARED_SCOPE` means only that the provider and collector evidence support the declared interval and data type. It does not imply that the provider itself contains every possible market event.
+
+### 20.3 No fabricated history
+
+If a provider has no historical endpoint for a specific feed, the system cannot generate historical trades/books from current snapshots. Missing history remains missing.
+
+If a second provider is used to fill a historical gap, those records retain their original provider identity and are not relabeled as bitFlyer data. Cross-provider splice requires a separately defined methodology and must be visible to Backtest and Research users.
+
+## 21. Multi-venue expansion policy
+
+### 21.1 Add one provider/venue at a time
+
+Each addition is a distinct work package:
+1. legal/data entitlement check;
+2. official API documentation review;
+3. instrument and market type identity mapping;
+4. capability profile;
+5. adapter contract;
+6. raw fixture capture;
+7. parser/normalizer tests;
+8. RateGovernor and connection-limit configuration;
+9. failure/reconnect/backfill test;
+10. data-quality thresholds;
+11. GUI visibility;
+12. Backtest suitability review;
+13. operational acceptance.
+
+No generic adapter abstraction alone authorizes a new provider to be switched on.
+
+### 21.2 Crypto spot
+
+Market-specific concerns:
+- 24/7 operation;
+- base/quote conventions;
+- quantity increments and fee asset;
+- venue custody and outage risk;
+- order-book depth/sequence semantics;
+- token/network migrations and asset identity;
+- exchange-specific symbol aliases.
+
+### 21.3 Equities
+
+Required provider/model capabilities before enabling a market:
+- exchange session calendars, holidays and early closes;
+- pre-market / post-market policy;
+- auctions and opening/closing crosses;
+- halts and trading pauses;
+- point-in-time instrument universe;
+- splits, dividends, rights, spin-offs and symbol changes;
+- delistings and survivorship controls;
+- delayed vs real-time entitlement;
+- bid/ask, consolidated tape and venue-specific quote semantics;
+- lot size and price bands where applicable.
+
+A current ticker endpoint alone is insufficient to certify an equity dataset for Backtest.
+
+### 21.4 FX
+
+Required capabilities:
+- currency pair convention;
+- bid/ask vs mid distinction;
+- provider/dealer-specific quote stream;
+- session and rollover calendars;
+- holiday schedules;
+- spread and financing/rollover model;
+- lot/pip definitions;
+- liquidity fragmentation and venue attribution.
+
+A single universal FX price must not be assumed to exist.
+
+### 21.5 Derivatives / CFD / perpetual / futures
+
+Required metadata:
+- contract type;
+- multiplier;
+- expiry or perpetual status;
+- settlement currency;
+- funding/financing;
+- index/mark/last price distinctions;
+- margin and liquidation semantics;
+- position mode and contract quantity unit.
+
+Spot and derivative instruments must not share a canonical instrument ID.
+
+## 22. Cross-provider price comparison and FX conversion
+
+### 22.1 Price comparison
+
+Before comparing two prices, verify:
+- same canonical instrument or explicitly comparable instrument pair;
+- same product type;
+- compatible quote currency;
+- same price semantics (last, bid, ask, mid, mark, index);
+- timestamp comparability;
+- delay status;
+- market session status;
+- source quality and entitlement.
+
+If these conditions are not met, label the values `NOT_DIRECTLY_COMPARABLE`.
+
+### 22.2 No silent source blending
+
+Do not average venue prices, splice candles, or choose the “best” current price without a separately approved valuation methodology. Market-specific strategy execution always uses the source and venue declared by that strategy/adapter.
+
+### 22.3 FX conversion
+
+Currency conversion is its own feed/domain:
+- base currency;
+- quote currency;
+- bid/ask/mid semantics;
+- provider;
+- event and received timestamps;
+- rate source and version;
+- freshness;
+- conversion direction.
+
+For conservative liquidation/valuation:
+- conversion policy must be defined by Accounting/Risk;
+- do not automatically use mid price for liquidation estimates;
+- if the FX quote is stale or unavailable, affected base-currency exposure/PnL is unavailable or degraded;
+- never invent a fallback exchange rate.
+
+## 23. Operational monitoring
+
+### 23.1 Per-feed metrics
+
+- connection state;
+- last successful connection;
+- connection uptime;
+- reconnect count;
+- last message receive time;
+- message rate;
+- parse success/failure counts;
+- schema mismatch count;
+- queue depth;
+- dropped message count (must remain zero unless explicitly documented non-critical drop policy);
+- raw archive latency;
+- normalization latency;
+- provider event to receipt latency where timestamps permit;
+- rate-governor utilization;
+- retry count;
+- backfill status;
+- current quality state;
+- gap count / oldest open gap.
+
+### 23.2 Alerts
+
+Critical:
+- raw persistence failure;
+- event drop / queue overflow on required stream;
+- unexpected instrument mapping;
+- schema mismatch affecting required event;
+- unresolved data gap affecting a live/paper strategy input;
+- system clock outside tolerance;
+- repeated provider disconnect / backoff exhaustion;
+- storage or Ledger unavailable.
+
+Warning:
+- elevated latency;
+- rate budget nearing configured ceiling;
+- intermittent REST failure;
+- ticker lag while executions remain current;
+- historical backfill partial;
+- provider docs/profile version changed.
+
+### 23.3 GUI integration
+
+GUI Data Quality and System Health must surface:
+- provider/feed identity;
+- product/instrument;
+- connection session;
+- freshness and continuity state;
+- source timestamp availability;
+- sequence availability;
+- missing-data intervals;
+- rate-governor status;
+- backfill recoverability;
+- adapter/parser version;
+- relevant raw artifact and event IDs.
+
+Never show only a generic `API Connected` status.
+
+## 24. Test strategy
+
+### 24.1 Contract tests
+
+For every Adapter:
+- valid payload fixtures;
+- unknown extra fields;
+- missing required fields;
+- unknown enum values;
+- malformed JSON;
+- null/empty values;
+- invalid numeric values;
+- timestamp parsing and timezone;
+- unsupported product;
+- source mapping mismatch;
+- provider API error responses;
+- pagination boundaries;
+- rate-limit response handling.
+
+### 24.2 Data correctness tests
+
+- Decimal precision preserved;
+- base/quote/quantity units correct;
+- source ID and canonical instrument mapping correct;
+- provider event time not replaced by received time;
+- missing sequence remains null;
+- duplicate detection does not merge distinct events;
+- repeated ingest is idempotent;
+- conflicting duplicate is quarantined;
+- late event creates a correction path;
+- normalized output can be regenerated from raw fixtures.
+
+### 24.3 WebSocket tests
+
+- connect / subscribe / acknowledgement;
+- unexpected close;
+- network interruption;
+- delayed heartbeat;
+- no-message stale feed;
+- duplicate message;
+- out-of-order provider message where possible;
+- unknown channel message;
+- reconnect and resubscribe;
+- missing event interval;
+- connection session rollover;
+- queue overflow;
+- storage outage while stream active.
+
+### 24.4 Order book tests
+
+- snapshot initialization;
+- unsorted levels;
+- delta add/update/delete;
+- `size = 0` deletion;
+- `price = 0` special handling;
+- malformed level;
+- duplicate delta;
+- disconnect invalidation;
+- restart reset;
+- snapshot recovery;
+- unverified continuity never promoted to validated;
+- stale book restrictions enforced by consumers.
+
+### 24.5 REST/backfill tests
+
+- count/before/after pagination;
+- repeated page;
+- provider retention boundary;
+- partial page / timeout;
+- rate limit and backoff;
+- overlapping backfill;
+- unfillable gap;
+- no event time / no sequence;
+- API schema change;
+- source response with unexpected market type.
+
+### 24.6 Cross-market tests (future)
+
+- Spot vs CFD same base/quote remain distinct;
+- symbol alias mapping is effective-dated;
+- equity split does not rewrite raw price history;
+- FX bid/ask direction conversion;
+- session calendar prevents false missing-bar alerts during closed periods;
+- stale conversion quote invalidates affected converted valuation.
+
+### 24.7 Fault injection
+
+- DNS failure;
+- TLS failure;
+- provider timeout;
+- provider maintenance;
+- 429 / rate-limit block;
+- 5xx error storm;
+- host clock skew;
+- process restart;
+- disk full;
+- filesystem permission error;
+- SQLite writer lock/backlog;
+- network partition;
+- corrupted raw artifact/hash mismatch.
+
+v1.1で追加するfault injection受入基準（§24.7への追加項目）:
+
+- Raw保存後のプロセス強制停止（manifest commit前 / 後、両ケース）
+- Ledger保存後のプロセス強制停止（commit前 / 後、両ケース）
+- Parquet書き込み途中の停止（footer未完了・manifest未record）
+- Disk Full（既存項目の強化: 影響feedのfail-closedと自動削除禁止の検証を含む）
+- Queue Overflow（必須streamでのdata loss incident記録、黙破棄しないことの検証）
+- Provider切断と再接続（gap record作成、reconnectだけでLIVEに戻さないことの検証）
+- Clock Skew（host clock歪み時のquality warningとtime-sensitive evaluation停止の検証）
+- Duplicate ID Payload Conflict（§16.3: 両payload保持、quarantine、任意のchosen一方にしないこと）
+- Provider Failover（§12.6: 条件未充足時の用途停止、追跡項目の完全性）
+- Unknown Capability（`UNKNOWN`を`SUPPORTED`として扱わないこと、`UNSUPPORTED`応答の検証）
+- Consumer Eligibilityの誤許可防止（品質状態 alone による自動許可が起きないこと。特にLive Order Eligibility。§15.4.4）
+
+### 24.8 Property-based and replay testing scope (v1.1 addition)
+
+既存baselineのHypothesis（Property-based Testing）を以下に適用する。
+
+- normalize / parseの冪等性: 同一raw入力から同一のcanonical eventが再現されること（float変換なし、Decimal保持）。
+- dedupe性: 重複ingestが論理イベントを重複作成しないこと（identity定義の範囲内）。
+- 単位・precision保存: base/quote/quantity unitとscaleが変換過程で失われないこと。
+- order book整理の不変条件: 内部sort後もraw配列のprovider orderが保持されること。
+- gap検出のsoundness: 根拠なく`COMPLETE_WITHIN_DECLARED_SCOPE`や`NO_TRADES_CONFIRMED`を生成しないこと。
+- eligibilityのmonotonicity禁止: 品質state変化のみでeligibility記録が自動書き換わらないこと。
+
+Replay Testingを以下に適用する。
+
+- 永続化済みraw artifactの replay による正規化結果の再現（normalizer versionを記録した上でbyte-level consistencyを確認）。
+- crash recoveryシナリオ（§17.5.2、§19.4）の再現: 強制停止ポイントごとの復旧手順テスト。
+- reconnect / gapシナリオ（§9.7、§13.3、§19.3）の再現。
+- backfill・retention境界シナリオ（§9.4、§12.3、§20.1）の再現。
+
+Property-based testとReplay testは、通常の単体テストに加えてintegration levelでも受入基準とする。
+
+## 25. Acceptance criteria
+
+A provider/feed is accepted for a declared use only when:
+
+1. Provider/API documentation is reviewed and version/date recorded.
+2. Data entitlement and retention constraints are understood.
+3. Instrument identity and product type are unambiguous.
+4. Adapter capability profile is complete for the intended data type.
+5. Raw data is persisted before being treated as durable evidence.
+6. Raw hash and manifest checks pass.
+7. Canonical mapping tests pass.
+8. Decimal and timestamp semantics are verified.
+9. Missing event time/sequence are preserved as missing.
+10. Duplicate and late-event behavior is tested.
+11. Reconnect gap behavior is tested.
+12. Backfill and retention limitations are documented.
+13. RateGovernor is shared across clients in the same rate bucket.
+14. Queue limits and overflow behavior are tested.
+15. Required consumer-specific quality gate is enforced.
+16. GUI displays freshness, source and warnings accurately.
+17. No new Private API or order capability has been introduced unintentionally.
+18. Failure of this feed is isolated to the correct dependency scope.
+19. Data manifests and test evidence are reproducible.
+20. Explicit owner approval exists for the declared use.
+21. (v1.1) Storage recovery behavior (§17.5) is tested for every storage layer, including incomplete-write detection and idempotent reprocessing.
+22. (v1.1) Consumer eligibility decisions (§15.4.3) are recorded append-only with reason, policy version and decision time; no eligibility is derived from quality state alone.
+23. (v1.1) Queue overflow and backpressure behavior (§18.2.1) is tested, including data-loss detection and the prohibition on silently dropping critical data.
+24. (v1.1) The v1.1 fault-injection acceptance list (§24.7) and the property-based / replay testing scope (§24.8) are satisfied for the declared use.
+
+Acceptance for Research/GUI observation does not imply acceptance for Backtest, Paper strategy, Risk valuation, or Live execution. Each stricter use requires additional evidence.
+
+## 26. Implementation sequence (future work only)
+
+### Stage A — Preserve and validate initial bitFlyer Public data foundation
+- Review the Phase 1-A/B handoff and current implementation.
+- Verify exact endpoint/channel allowlist.
+- Confirm timestamp/sequence semantics per endpoint.
+- Confirm raw archive and manifest behavior.
+- Confirm queue, reconnect, gap and backfill handling.
+- Confirm that the current `BTC_JPY` Spot allowlist is explicit.
+- Do not expand market universe or add Private APIs.
+
+### Stage B — Canonical metadata and quality
+- Instrument / Venue / Provider / Feed registry.
+- Versioned VenueInstrumentMapping.
+- Provider capability registry.
+- Common quality taxonomy and gap lifecycle.
+- Data lineage across raw -> normalized -> derived.
+
+Any changes needed to Phase 1-A/B canonical schemas must go through a separate compatibility/migration review.
+
+### Stage C — Multi-feed resilience
+- independent feed supervisors;
+- shared RateGovernor;
+- bounded queues;
+- restart recovery;
+- per-feed coverage manifests;
+- operational metrics and GUI visibility.
+
+### Stage D — First additional provider (future approval required)
+Choose only after business, legal, data entitlement and instrument requirements are established. Implement one provider and one market type at a time. Do not activate multiple venues merely to prove the abstraction.
+
+### Stage E — Additional asset classes
+Equities and FX each require dedicated calendar, corporate-action/rollover, price semantics, entitlement, unit, accounting and validation contracts.
+
+### Stage F — Portfolio and strategy integration
+Only after each Market Data feed is accepted for the exact consumer:
+- Backtest;
+- Research;
+- Paper strategy;
+- Portfolio/Risk valuation;
+- Live market data (separate certification).
+
+## 27. Open decisions before implementation
+
+The following are intentionally unresolved and must not be guessed by an implementation agent:
+
+1. Exact freshness thresholds for ticker, executions, REST snapshot and each future instrument/timeframe.
+2. Required market-data completeness standard for each strategy and consumer.
+3. Exact acceptable use of bitFlyer order-book reconstruction while provider sequence/timestamp is unavailable.
+4. Whether a second independent public market-data source is required for cross-checking.
+5. Exact REST polling schedule and rate-governor internal budget after measuring current load.
+6. Raw artifact rotation sizes and retention period.
+7. Backfill overlap duration per data type.
+8. Historical market-data provider selection for equity and FX backtests.
+9. Legal/data entitlement requirements and storage/redistribution rights per provider.
+10. Canonical instrument ID format and full instrument metadata schema.
+11. Provider-specific clock-skew tolerances.
+12. Consumer quality policy for Research vs Backtest vs Paper vs Risk.
+13. Criteria for switching to an alternate provider after a venue/feed outage.
+14. Data correction / restatement policy for provider corrections.
+15. Whether historical order-book replay is required, and its minimum sequence/completeness standard.
+
+Each decision requires recorded evidence, selected option, rejected alternatives, owner, impact and version.
+
+### 27.1 Decision timing classification (v1.1 addition)
+
+上記15項目を、決定すべき時点ごとに分類する。決定責任者はrole placeholderとする（プロダクト／システム名未決定のため、具体名は決定時に割当てる）。数値・閾値は根拠がないため本書では確定しない。
+
+| # | 項目 | 決定タイミング | 決定責任者（role） | 必要な証拠 | 未決定時の安全な動作 |
+|---|---|---|---|---|---|
+| 1 | Freshness thresholds | 初期実装前に決定 | Data Quality owner | 計測されたevent interval分布、provider docsのupdate behavior、consumer gate要件 | stricter consumer（Strategy Signal / Paper / Risk / Live）への自動許可をしない。表示・観察のみ |
+| 2 | Completeness standard per strategy/consumer | Backtest要件確定前に決定 | Strategy owner + Data owner | 戦略ごとの入力要件、coverage evidence、§20のcoverage states定義 | 完全性をclaimしない。Backtest入力は不許可 |
+| 3 | Order-book reconstruction acceptable use | 初期実装前に決定 | Data Quality owner + Risk owner | bitFlyer board payloadの公式仕様再確認（§28）、reconnect behaviorのobservation記録 | `BOOK_CONTINUITY_UNVERIFIED` を保持。§13.5の禁止項目を適用（観察のみ） |
+| 4 | 第二の独立public sourceの要否 | 追加Provider導入前に決定 | Data owner | cross-check要件、entitlement、provider比較評価 | 単一source caveatを明示。cross-checkを前提とした用途を許可しない |
+| 5 | REST polling schedule / rate budget | 初期実装前に決定 | Operations owner | 実負荷計測、provider documented ceiling（§9.5）、headroom要件 | documented ceilingを下回る保守的な間隔・budgetのみ使用（§9.5の既存規則） |
+| 6 | Raw rotation sizes / retention | 初期実装前に決定 | Operations owner + Legal owner | disk容量計測、provider retention/entitlement制約（§17.4）、backup方針 | 既存baselineの承認済みrotation方針のみ使用。未承認の削除・短縮はしない |
+| 7 | Backfill overlap duration | 初期実装前に決定 | Data owner | late-arrival計測、provider pagination仕様（§9.4） | overlap windowを使わない。完全性をclaimせずlimitationsを記録 |
+| 8 | Equity/FX historical provider selection | 株式・FX等の追加前に決定 | Data owner + Legal owner | provider選定評価、entitlement、corporate action対応 capability | 株式・FXは無効（初期対象外）。historyなしにBacktest化しない |
+| 9 | Legal/entitlement requirements per provider | 追加Provider導入前に決定 | Legal owner | 各providerの公式利用規約、再配布権、delay classification | 初期承認済みbitFlyer Public範囲のみ。未確認providerのデータを使用しない |
+| 10 | Canonical instrument ID format / metadata schema | Stage B/C実施前に決定 | Architecture owner | 既存v11.4.3 schema契約の確認、§4のlogical attributesとの整合レビュー | 自動canonical ID生成をしない。source code + 明示mapping reviewのみ |
+| 11 | Provider-specific clock-skew tolerances | 初期実装前に決定 | Operations owner | NTP/同期状態のmonitoring記録、provider timestamp精度の調査 | 任意のtoleranceを適用しない。skew検知時はwarningとし、time-sensitive evaluationをblockする（§8.2のfail-closed） |
+| 12 | Consumer quality policy (Research/Backtest/Paper/Risk) | Backtest要件確定前に決定 | Data Quality owner + Strategy owner | §15.4のpolicy表の運用検証、各consumerのgate要件定義 | 最も厳しい共通policy（観察のみ）を適用。strategy / Backtest / Risk利用を許可しない |
+| 13 | Alternate provider switching criteria | 追加Provider導入前に決定 | Data owner + Operations owner | §12.6の条件充足checklist、切替drill記録 | failoverしない。障害useは停止（§12.6） |
+| 14 | Data correction / restatement policy | Stage B/C実施前に決定 | Data owner | provider correction behaviorのobservation、§16.4のappend-only規則との整合 | restatementしない。修正は新version / append-only correctionのみ |
+| 15 | Historical order-book replay requirement / completeness standard | Backtest要件確定前に決定 | Strategy owner + Data owner | replay要件の定義、§13のcontinuity制約、provider history capability | order bookをBacktest fill入力に使用しない |
+
+分類の注意:
+
+- 「初期実装前に決定」の項目が未決定の場合でも、Collectorの収集・保存自体は上記の安全動作のもとで開始可能とする（strictな用途のみ停止）。
+- 各決定は§27末尾の規則（evidence、selected option、rejected alternatives、owner、impact、versionの記録）に従う。
+- 未決定の項目を実装担当者が独自に数値・閾値で補完してはならない。
+
+## 28. Official source references checked for bitFlyer adapter facts
+
+The following official documentation was consulted for this design. Provider documentation can change; implementation must re-check it immediately before adapter development or modification.
+
+1. HTTP API documentation: https://lightning.bitflyer.com/docs/api
+   - Public endpoints, market list, ticker, board, executions, board state, health, pagination and published API limits.
+2. Realtime API overview: https://bf-lightning-api.readme.io/docs/realtime-api
+   - Supported WebSocket protocols and realtime continuity behavior.
+3. JSON-RPC 2.0 over WebSocket: https://bf-lightning-api.readme.io/docs/endpoint-json-rpc
+   - Endpoint, subscribe methods and channel message handling.
+4. Ticker channel: https://bf-lightning-api.readme.io/docs/realtime-ticker
+5. Executions channel: https://bf-lightning-api.readme.io/docs/realtime-executions
+6. Board snapshot channel: https://bf-lightning-api.readme.io/docs/realtime-board-snapshot
+7. Board delta channel: https://bf-lightning-api.readme.io/docs/realtime-board
+8. Realtime API rate limits: https://bf-lightning-api.readme.io/docs/realtime-api-limit
+
+## Appendix A. Initial bitFlyer source-to-domain map
+
+| Provider source | Provider data | Internal data type | Timestamp / sequence rule |
+|---|---|---|---|
+| REST `/getmarkets` | Product catalog | `INSTRUMENT_METADATA` | Retrieval time is local; no fabricated event time |
+| REST `/getticker` | Ticker, UTC timestamp, tick_id | `TICKER` | Store documented UTC timestamp and tick_id; do not call tick_id a trade sequence |
+| REST `/getboard` | bids/asks/mid_price | `ORDER_BOOK_SNAPSHOT` | No documented source event time/sequence in response; retain null and record `received_at` |
+| REST `/getexecutions` | Trade history with id/exec_date | `TRADE` | Preserve provider execution ID and event time |
+| REST `/getboardstate` | health + product/book state | `MARKET_STATUS` | Retrieval time; preserve health and state separately |
+| REST `/gethealth` | exchange health status | `MARKET_STATUS` | Retrieval time; do not merge with board state |
+| WS ticker channel | Ticker updates | `TICKER` | Preserve provider timestamp/tick_id; ticker update rate may be limited |
+| WS executions channel | Execution batches | `TRADE` | Preserve each provider execution ID and exec_date |
+| WS board snapshot channel | Full depth snapshot | `ORDER_BOOK_SNAPSHOT` | No documented sequence/time in listed fields; mark continuity limits |
+| WS board delta channel | Price-level changes | `ORDER_BOOK_DELTA` | No documented sequence/time in listed fields; cannot prove continuity solely from local receipt order |
+
+## Appendix B. Non-negotiable safety boundary
+
+本書はMarket Dataの設計基準であり、Private API、注文、出金、資産移動、Live tradingを許可しない。初期実装対象は承認されたbitFlyer Public BTC_JPY Spotデータの範囲に限定する。将来の複数venue・複数asset classへの対応は、各provider / instrument / consumer単位の適格性審査と明示的な承認を必要とする。
